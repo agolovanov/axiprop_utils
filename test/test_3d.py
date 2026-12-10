@@ -44,7 +44,8 @@ def test_analyze_field_gaussian_3d():
     fwhm_y = fwhm(stats['fluence_y'], stats['y'])
     np.testing.assert_allclose(fwhm_y.m_as('m'), radius_y.m_as('m') * np.sqrt(2 * np.log(2)), rtol=1e-3)
 
-    np.testing.assert_allclose(np.trapezoid(stats['power'], stats['t']).m_as('J'), energy.m_as('J'), rtol=1e-3)
+    dt = stats['t'][1] - stats['t'][0]
+    np.testing.assert_allclose((stats['power'].sum() * dt).m_as('J'), energy.m_as('J'), rtol=1e-3)
     np.testing.assert_allclose(
         np.trapezoid(stats['spectral_power'], stats['omega']).m_as('J'), energy.m_as('J'), rtol=1e-3
     )

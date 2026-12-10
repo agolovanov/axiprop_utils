@@ -37,7 +37,8 @@ def test_analyze_field_gaussian():
     np.testing.assert_allclose(stats['r_fwhm'].m_as('m'), fwhm.m_as('m') / 2)
     np.testing.assert_allclose(stats['w0'].m_as('m'), radius.m_as('m'), rtol=1e-3)
 
-    np.testing.assert_allclose(np.trapezoid(stats['power'], stats['t']).m_as('J'), energy.m_as('J'), rtol=1e-3)
+    dt = stats['t'][1] - stats['t'][0]
+    np.testing.assert_allclose((stats['power'].sum() * dt).m_as('J'), energy.m_as('J'), rtol=1e-3)
     np.testing.assert_allclose(
         np.trapezoid(stats['spectral_power'], stats['omega']).m_as('J'), energy.m_as('J'), rtol=1e-3
     )

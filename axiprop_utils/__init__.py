@@ -425,10 +425,11 @@ def analyze_field(
         power = np.trapezoid(np.trapezoid(intensity, dx=dy, axis=2), dx=dx, axis=1).to('TW')
     else:
         power = np.trapezoid(intensity * r_axis * 2 * np.pi, dx=dr).to('TW')
-    energy = np.trapezoid(power, dx=dt).to('J')
+    # FFT samples cover a period of Nt * dt, including the interval across the time boundary.
+    energy = (np.sum(power) * dt).to('J')
     duration = fwhm(power, t_axis)
     on_axis_duration = fwhm(intensity_axis, t_axis)
-    fluence = np.trapezoid(intensity, dx=dt, axis=0).to('J/cm^2')
+    fluence = (np.sum(intensity, axis=0) * dt).to('J/cm^2')
     if is_3d:
         fluence_x = fluence[:, iy_center]
         fluence_y = fluence[ix_center, :]
