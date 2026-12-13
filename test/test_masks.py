@@ -81,6 +81,7 @@ def test_mask_apply(mask):
         1 * ureg.mm,
         t_axis=np.linspace(-120, 120, 64) * ureg.fs,
         r_axis=np.linspace(0, 3, 48) * ureg.mm,
+        n_dump_t=0,
     )
     field_before = envelope.Field.copy()
     spectrum_before = envelope.Field_ft.copy()

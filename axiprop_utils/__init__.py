@@ -577,8 +577,16 @@ def analyze_time_series(field_array, z_axis, t_axis, r_axis, k0, is_3d=False, sh
     for i, z in enumerate(tqdm(z_axis, disable=not show_progress)):
         t_loc = (t_axis.min() + z_axis[i] / c).to('s').magnitude
 
-        sclDiag = ScalarFieldEnvelope(k0=k0, t_axis=t_axis.m_as('s'), n_dump_r=4, n_dump_t=4)
-        sclDiag.import_field_ft(field_array[i], t_loc=t_loc, r_axis=r_axis_import, transform=True)
+        sclDiag = ScalarFieldEnvelope(k0=k0, t_axis=t_axis.m_as('s'), n_dump_r=0, n_dump_t=0)
+        sclDiag.import_field_ft(
+            field_array[i],
+            t_loc=t_loc,
+            r_axis=r_axis_import,
+            transform=True,
+            clean_boundaries=False,
+            clean_boundaries_r=False,
+            clean_boundaries_t=False,
+        )
         analysis = analyze_field(sclDiag)
 
         max_intensity[i] = analysis['max_intensity'].m_as('W/cm^2')
@@ -852,8 +860,16 @@ def envelope_from_time_series(time_series: dict, iteration):
     r_axis = time_series['r'].m_as('m')
     t_axis = time_series['t'].m_as('s')
 
-    scl = ScalarFieldEnvelope(k0=k0, t_axis=t_axis, n_dump_r=4, n_dump_t=4)
-    scl.import_field_ft(time_series['field'][iteration], t_loc=t_loc, r_axis=r_axis, transform=True)
+    scl = ScalarFieldEnvelope(k0=k0, t_axis=t_axis, n_dump_r=0, n_dump_t=0)
+    scl.import_field_ft(
+        time_series['field'][iteration],
+        t_loc=t_loc,
+        r_axis=r_axis,
+        transform=True,
+        clean_boundaries=False,
+        clean_boundaries_r=False,
+        clean_boundaries_t=False,
+    )
     return scl
 
 
@@ -878,10 +894,15 @@ def apply_spectral_multiplier(envelope: ScalarFieldEnvelope, multiplier: np.ndar
     else:
         r_axis = envelope.r
 
-    envelope_new = ScalarFieldEnvelope(
-        k0=envelope.k0, t_axis=envelope.t, n_dump_r=envelope.n_dump_r, n_dump_t=envelope.n_dump_t
+    envelope_new = ScalarFieldEnvelope(k0=envelope.k0, t_axis=envelope.t, n_dump_r=0, n_dump_t=0)
+    envelope_new.import_field_ft(
+        envelope.Field_ft * multiplier,
+        r_axis=r_axis,
+        transform=True,
+        clean_boundaries=False,
+        clean_boundaries_r=False,
+        clean_boundaries_t=False,
     )
-    envelope_new.import_field_ft(envelope.Field_ft * multiplier, r_axis=r_axis, transform=True)
     return envelope_new
 
 
@@ -901,36 +922,19 @@ def save_to_lasy(envelope: ScalarFieldEnvelope, filename: str | Path):
     FileNotFoundError
         if lasy fails to write an expected file.
     """
+    from axiprop.utils import export_to_lasy
+
     filename = Path(filename)
+    if not filename.suffix:
+        filename = filename.with_suffix('.h5')
     write_dir = filename.parent
-    if filename.suffix:
-        format = filename.suffix[1:]
-        prefix = filename.stem
-    else:
-        prefix = 'h5'
-        filename = filename.name
-    expected_lasy_filename = write_dir / f'{prefix}_00000.{format}'
-    final_filename = write_dir / f'{prefix}.{format}'
+    file_format = filename.suffix[1:]
+    prefix = filename.stem
+    expected_lasy_filename = write_dir / f'{prefix}_00000.{file_format}'
+    final_filename = filename
 
-    from lasy.laser import Laser
-    from lasy.profiles.gaussian_profile import GaussianProfile
-    from scipy.constants import speed_of_light
-
-    t_peak = 0.0e-15  # s
-    pol = (1, 0)
-    lambda0 = 2 * np.pi * speed_of_light / envelope.omega0  # m
-
-    gaussian = GaussianProfile(lambda0, pol, 1.0, 30e-6, 60e-15, t_peak)
-
-    dim = 'rt'
-    lo = (envelope.r.min(), envelope.t.min())
-    hi = (envelope.r.max(), envelope.t.max())
-    npoints = (envelope.r.size, envelope.t.size)
-
-    laser = Laser(dim, lo, hi, npoints, gaussian)
-    laser.grid.temporal_field[0] = envelope.Field.T.copy()
-
-    laser.write_to_file(prefix, file_format=format, write_dir=write_dir.resolve())
+    laser = export_to_lasy(([envelope], np.array([0])), dimensions='rt')
+    laser.write_to_file(prefix, file_format=file_format, write_dir=write_dir.resolve())
 
     if expected_lasy_filename.exists():
         expected_lasy_filename.rename(final_filename)
@@ -938,9 +942,7 @@ def save_to_lasy(envelope: ScalarFieldEnvelope, filename: str | Path):
         raise FileNotFoundError(f'File {expected_lasy_filename} was not created by the lasy writer')
 
 
-def read_from_lasy(
-    filename: Path | str, energy_coeff: float = 1.0, n_dump: int = 4, attenuate_boundaries: bool = True
-) -> ScalarFieldEnvelope:
+def read_from_lasy(filename: Path | str, energy_coeff: float = 1.0, *, n_dump_r: int = 0) -> ScalarFieldEnvelope:
     """Read a scalar field envelope from a lasy file.
 
     Parameters
@@ -949,39 +951,33 @@ def read_from_lasy(
         path to the input file
     energy_coeff : float, optional
         factor to adjust the energy after reading, by default 1.0
-    n_dump : int, optional
-        number of cells to be used for attenuating boundaries, by default 4
-    attenuate_boundaries : bool, optional
-        whether to apply boundary attenuation after reading. Should be set to False if the envelope already has attenuation applied (e.g. it was generated by save_to_lasy), by default True
+    n_dump_r : int, optional
+        Number of samples tapered at the outer radial boundary. Zero (the
+        default) disables damping. Tapering removes energy; the result
+        is not renormalized. Temporal damping is not applied.
 
     Returns
     -------
     ScalarFieldEnvelope
         the resulting envelope
+
     """
-    import h5py
-    from scipy.constants import speed_of_light
+    from axiprop.utils import import_from_lasy_grid
+    from lasy.profiles.from_openpmd_profile import FromOpenPMDProfile
+    from lasy.utils.grid import Grid
 
-    with h5py.File(filename, mode='r') as f:
-        dset = f['/data/0/meshes/laserEnvelope']
-        env = np.array(dset)
-        env = env[0] * np.sqrt(energy_coeff)
-        nt, nr = env.shape
-        dt, dr = dset.attrs['gridSpacing'] * dset.attrs['gridUnitSI']
-        omega = dset.attrs['angularFrequency']
-        t_min_lasy = dset.attrs['gridGlobalOffset'][0]
-
-    t_axis = np.linspace(t_min_lasy, t_min_lasy + dt * (nt - 1), nt)
-    r_axis = np.linspace(0, dr * (nr - 1), nr)
-
-    scl = ScalarFieldEnvelope(omega / speed_of_light, t_axis, n_dump_r=n_dump, n_dump_t=n_dump)
-
-    if attenuate_boundaries:
-        scl.import_field(env, r_axis=r_axis)
-    else:
-        scl.import_field(env, r_axis=r_axis, transform=False)
-        scl.time_to_frequency()
-
+    profile = FromOpenPMDProfile(str(filename), envelope_name='laserEnvelope')
+    if profile.dim != 'rt' or profile.array.shape[0] != 1:
+        raise NotImplementedError('Only axisymmetric LASY fields with azimuthal mode zero are supported')
+    r_axis, t_axis = profile.axes['r'], profile.axes['t']
+    grid = Grid('rt', (r_axis[0], t_axis[0]), (r_axis[-1], t_axis[-1]), (r_axis.size, t_axis.size), n_azimuthal_modes=1)
+    # Exclude LASY's extra mirrored radial sample, if present, without interpolation.
+    grid.set_temporal_field(profile.array[:, -r_axis.size :, :])
+    containers, _ = import_from_lasy_grid(grid, 'rt', profile.omega0, nr_boundary=n_dump_r)
+    scl = containers[0]
+    scaling = np.sqrt(energy_coeff)
+    scl.Field *= scaling
+    scl.Field_ft *= scaling
     return scl
 
 
@@ -1042,8 +1038,16 @@ def propagate_envelope(
 
     r_axis = get_propagator_r_axis(propagator)
 
-    new_envelope = ScalarFieldEnvelope(envelope.k0, envelope.t, n_dump_r=envelope.n_dump_r, n_dump_t=envelope.n_dump_t)
-    new_envelope.import_field_ft(E_propagated, t_loc=t_loc, r_axis=r_axis, transform=True)
+    new_envelope = ScalarFieldEnvelope(envelope.k0, envelope.t, n_dump_r=0, n_dump_t=0)
+    new_envelope.import_field_ft(
+        E_propagated,
+        t_loc=t_loc,
+        r_axis=r_axis,
+        transform=True,
+        clean_boundaries=False,
+        clean_boundaries_r=False,
+        clean_boundaries_t=False,
+    )
     return new_envelope
 
 
