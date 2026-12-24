@@ -527,7 +527,35 @@ def analyze_field(
     return output
 
 
-def analyze_time_series(field_array, z_axis, t_axis, r_axis, k0, is_3d=False, show_progress=True):
+def analyze_time_series(
+    field_array, z_axis, t_axis, r_axis, k0, is_3d=False, show_progress=True, *, include_field: bool = True
+) -> dict:
+    """Calculate diagnostics from propagated spectral envelopes.
+
+    Parameters
+    ----------
+    field_array : np.ndarray
+        The spectral envelopes indexed by axial position.
+    z_axis : pint.Quantity
+        The axial positions.
+    t_axis : pint.Quantity
+        The time grid of an envelope.
+    r_axis : pint.Quantity or tuple of pint.Quantity
+        The radial grid for an axisymmetric envelope or the x and y grids for a 3D envelope.
+    k0 : float
+        The central wavenumber in inverse meters.
+    is_3d : bool, optional
+        Whether the envelopes have a Cartesian transverse grid, by default False.
+    show_progress : bool, optional
+        Whether to display a progress bar, by default True.
+    include_field : bool, optional
+        Whether to include the input spectral envelopes under the ``'field'`` key, by default True.
+
+    Returns
+    -------
+    dict
+        The axes, field diagnostics, and optionally the input spectral envelopes.
+    """
     from pic_utils.functions import fwhm, fwhm_radial
     from tqdm.auto import tqdm
 
@@ -649,7 +677,6 @@ def analyze_time_series(field_array, z_axis, t_axis, r_axis, k0, is_3d=False, sh
         'z': z_axis,
         't': t_axis,
         'k0': k0 / ureg.m,
-        'field': field_array,
         'a0': a0,
         'max_intensity': max_intensity,
         'intensity_axis': intensity_axis,
@@ -661,6 +688,9 @@ def analyze_time_series(field_array, z_axis, t_axis, r_axis, k0, is_3d=False, sh
         'centroid_position_axis': centroid_position_axis,
         'dv_centroid': dv_centroid,
     }
+
+    if include_field:
+        res['field'] = field_array
 
     if is_3d:
         res['x'] = x_axis
@@ -833,7 +863,30 @@ def get_propagator_r_axis(
         return propagator.r
 
 
-def calculate_time_series(envelope: ScalarFieldEnvelope, z_axis, prop=None, *, show_progress=True):
+def calculate_time_series(
+    envelope: ScalarFieldEnvelope, z_axis: pint.Quantity, prop=None, *, show_progress=True, include_field: bool = True
+) -> dict:
+    """Propagate an envelope and calculate diagnostics at each axial position.
+
+    Parameters
+    ----------
+    envelope : ScalarFieldEnvelope
+        The input envelope.
+    z_axis : pint.Quantity
+        Axial positions at which to calculate diagnostics.
+    prop : StepperNonParaxial or StepperFresnel, optional
+        The propagator to use. By default, one is created for the envelope.
+    show_progress : bool, optional
+        Whether to display progress bars, by default True.
+    include_field : bool, optional
+        Whether to retain the propagated spectral envelopes under the ``'field'`` key, by default True.
+        Set to False to release the field array after computing the diagnostics.
+
+    Returns
+    -------
+    dict
+        The axes, field diagnostics, and optionally the propagated spectral envelopes.
+    """
     is_3d = is_envelope_3d(envelope)
 
     if prop is None:
@@ -848,7 +901,14 @@ def calculate_time_series(envelope: ScalarFieldEnvelope, z_axis, prop=None, *, s
         r_axis = r_axis * ureg.m
 
     return analyze_time_series(
-        field_propagated, z_axis, t_axis, r_axis, envelope.k0, is_3d=is_3d, show_progress=show_progress
+        field_propagated,
+        z_axis,
+        t_axis,
+        r_axis,
+        envelope.k0,
+        is_3d=is_3d,
+        show_progress=show_progress,
+        include_field=include_field,
     )
 
 
