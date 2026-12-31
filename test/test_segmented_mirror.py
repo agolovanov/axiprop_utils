@@ -48,6 +48,7 @@ def test_segmented_continuity_and_boundary_convention(mirror):
         assert mirror.focal_distance(edge) == focus
         assert mirror.sag_der(edge) == pytest.approx(mirror.sag_der(edge + dr), rel=1e-9)
         assert not np.isclose(mirror.sag_der(edge - dr), mirror.sag_der(edge))
+        assert mirror.sag_second_der(edge) == mirror.sag_second_der(edge + dr)
         assert np.isnan(mirror.focal_distance_der(edge))
     assert mirror.sag(0 * ureg.mm) == 0 * ureg.m
     np.testing.assert_array_equal(mirror.focal_distance_der(np.array([0, 5, 15, 25, 30]) * ureg.mm), 0)
@@ -88,6 +89,27 @@ def test_segmented_phase_and_units(mirror):
     equivalent = SegmentedParabolicMirror(mirror.radial_edges.to('m'), mirror.focal_distances.to('mm'))
     np.testing.assert_allclose(equivalent.sag(r.to('cm')).m_as('m'), mirror.sag(r).m_as('m'), rtol=1e-14)
     assert mirror.sag(np.empty(0) * ureg.mm).shape == (0,)
+
+
+def test_segmented_projected_phase(mirror):
+    """Both corrections bring the phase closer to the exact ray path inside each segment."""
+    r = np.array([8, 18, 29]) * ureg.mm
+    kz = np.array([1e6])
+    r_m = r.m_as('m')
+    sag = mirror.sag(r).m_as('m')
+    focus = mirror.focal_distance(r).m_as('m')
+    # Each segment has a constant path to its focus. Subtract the path from
+    # the flat plane to that focus to get the exact phase on the plane.
+    path_to_focus = np.hypot(r_m, focus - sag) - sag
+    exact = np.exp(1j * kz[:, None] * (path_to_focus - np.hypot(r_m, focus)))
+
+    thin = mirror.spectral_multiplier(kz, r, phase_model='thin')
+    first = mirror.spectral_multiplier(kz, r, phase_model='projected_first_order')
+    second = mirror.spectral_multiplier(kz, r, phase_model='projected_second_order')
+    np.testing.assert_array_less(np.abs(first - exact), 0.1 * np.abs(thin - exact))
+    np.testing.assert_array_less(np.abs(second - exact), 0.1 * np.abs(first - exact))
+    np.testing.assert_array_equal(mirror.spectral_multiplier(kz, r, phase_model='projected'), second)
+    assert np.all(np.isfinite(mirror.spectral_multiplier(kz, mirror.radial_edges, phase_model='projected')))
 
 
 def test_segmented_parameters_are_protected():

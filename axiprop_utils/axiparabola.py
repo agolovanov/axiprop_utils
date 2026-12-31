@@ -193,6 +193,11 @@ class AxiparabolaPolynomial(AxisymmetricMirror):
         return 2 * self._b2 + r**2 * (4 * self._b4 + 6 * self._b6 * r**2)
 
     @typing.override
+    def sag_second_der(self, r: 'Quantity') -> 'Quantity':
+        r = self._radial_coordinate(r)
+        return 2 * self._b2 + r**2 * (12 * self._b4 + 30 * self._b6 * r**2)
+
+    @typing.override
     def focal_distance(self, r: 'Quantity') -> 'Quantity':
         r = self._radial_coordinate(r)
         return 1 / (2 * self._H_func(r)) - r**4 * (self._b4 + 2 * self._b6 * r**2)
@@ -360,6 +365,12 @@ class ConstantIntensityAxiparabola(AxisymmetricMirror):
         focal_distance = self.focal_distance(r)
         distance_to_focus = focal_distance - sag
         return 1 / (np.hypot(r, distance_to_focus) + distance_to_focus)
+
+    @typing.override
+    def sag_second_der(self, r: 'Quantity') -> 'Quantity':
+        distance_to_focus = self.focal_distance(r) - self.sag(r)
+        reflected_length = np.hypot(r, distance_to_focus)
+        return (1 - r * self.focal_distance_der(r) / reflected_length) / (reflected_length + distance_to_focus)
 
     @typing.override
     def focal_distance(self, r: 'Quantity') -> 'Quantity':

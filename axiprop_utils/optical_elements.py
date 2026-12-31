@@ -17,6 +17,8 @@ if typing.TYPE_CHECKING:
 
 ureg = pint.get_application_registry()
 
+_PhaseModel = typing.Literal['thin', 'projected', 'projected_first_order', 'projected_second_order', 'projected_exact']
+
 
 def _length_magnitude(value: Quantity) -> np.ndarray:
     if not isinstance(value, pint.Quantity):
@@ -200,6 +202,26 @@ class AxisymmetricMirror(ABC):
         """
         return (self._H_func(r) * r).m_as('')
 
+    def sag_second_der(self, r: Quantity) -> Quantity:
+        """Evaluate the second radial derivative of the mirror sag.
+
+        Parameters
+        ----------
+        r : pint.Quantity, scalar or array
+            Radial coordinates.
+
+        Returns
+        -------
+        pint.Quantity
+            Second derivative in inverse-length units, with the same shape as r.
+
+        Raises
+        ------
+        NotImplementedError
+            If the subclass does not supply an analytic second derivative.
+        """
+        raise NotImplementedError('This mirror does not implement an analytic second sag derivative')
+
     def focal_distance(self, r: Quantity) -> Quantity:
         """Evaluate the local focal distance from the reference plane.
 
@@ -242,6 +264,7 @@ class AxisymmetricMirror(ABC):
         r: Quantity,
         *,
         k0: float | Quantity | None = None,
+        phase_model: _PhaseModel = 'thin',
         nyquist_threshold: float = 1.0,
     ) -> np.ndarray:
         """Calculate the spectral multiplier produced by the mirror.
@@ -257,6 +280,15 @@ class AxisymmetricMirror(ABC):
             Central optical wavenumber, in inverse metres if unitless. When
             omitted, the sampling check is skipped; the carrier cannot be
             inferred reliably from the frequency axis.
+        phase_model : {'thin', 'projected', 'projected_first_order', 'projected_second_order', 'projected_exact'}, optional
+            'thin' uses -2 * sag as the path difference. The projected
+            models follow the reflected rays back to the flat plane.
+
+            'projected_first_order' adds the first correction to 'thin'.
+            'projected_second_order' adds the next correction as well.
+            'projected' uses the exact phase if the mirror can calculate it
+            and the second-order correction otherwise. 'projected_exact'
+            requires an exact solution.
         nyquist_threshold : float, optional
             Positive, finite phase-step limit in units of pi, default 1.
             Warn when the magnitude of the adjacent-point phase correction
@@ -269,33 +301,34 @@ class AxisymmetricMirror(ABC):
 
         Notes
         -----
-        The check uses the unwrapped sag difference over the entire radial
+        The check uses the unwrapped phase difference over the entire radial
         grid. It does not account for pulse amplitude, spectral bandwidth,
         or the incident wavefront, and is not a propagation accuracy guarantee.
+        The series works where the surface is smooth and shallow. Near a
+        join between segments, the reflected rays can overlap or leave a
+        gap. The series still uses one phase value per radius there.
         """
         if not np.isfinite(nyquist_threshold) or nyquist_threshold <= 0:
             raise ValueError('nyquist_threshold must be positive and finite')
 
-        sag = self.sag(r)
-        if not isinstance(sag, pint.Quantity):
-            raise TypeError('sag() must return a pint.Quantity')
+        path = self._pupil_path(r, phase_model)
 
         if isinstance(kz, pint.Quantity):
             kz = kz.m_as('1/m')
         else:
             kz = np.asarray(kz)
 
-        sag_m = sag.m_as('m')
-        if kz.ndim != 1 or sag_m.ndim != 1:
-            raise ValueError('kz and the evaluated sag must be one-dimensional')
-        if sag_m.shape != r.shape:
-            raise ValueError('sag() must return one value for each radial coordinate')
+        path_m = np.asarray(path.m_as('m'))
+        if kz.ndim != 1 or path_m.ndim != 1:
+            raise ValueError('kz and the evaluated pupil path must be one-dimensional')
+        if path_m.shape != r.shape:
+            raise ValueError('The pupil path must contain one value for each radial coordinate')
 
         if k0 is not None:
             k0_m = k0.m_as('1/m') if isinstance(k0, pint.Quantity) else k0
             if np.ndim(k0_m) != 0 or not np.isfinite(k0_m) or k0_m <= 0:
                 raise ValueError('k0 must be a positive, finite scalar wavenumber')
-            phase_steps = 2 * k0_m * np.abs(np.diff(sag_m))
+            phase_steps = k0_m * np.abs(np.diff(path_m))
             max_step = np.max(phase_steps, initial=0.0)
             if max_step > nyquist_threshold * np.pi:
                 warnings.warn(
@@ -306,21 +339,59 @@ class AxisymmetricMirror(ABC):
                     stacklevel=2,
                 )
 
-        return np.exp(-2j * kz[:, np.newaxis] * sag_m[np.newaxis, :])
+        return np.exp(1j * kz[:, np.newaxis] * path_m[np.newaxis, :])
 
-    def minimum_nr(self, r: Quantity, *, k0: float | Quantity, nyquist_threshold: float = 1.0) -> int:
-        """Estimate the minimum uniform radial point count from the sag slope.
+    def _pupil_path(self, r: Quantity, phase_model: _PhaseModel) -> Quantity:
+        if phase_model in ('projected', 'projected_exact'):
+            exact_path = self._exact_projected_path(r)
+            if exact_path is not None:
+                return exact_path
+            if phase_model == 'projected_exact':
+                raise NotImplementedError('This mirror does not provide an exact projected pupil phase')
+        elif phase_model not in ('thin', 'projected_first_order', 'projected_second_order'):
+            raise ValueError(f'Unknown phase_model: {phase_model!r}')
+
+        sag = self.sag(r)
+        if not isinstance(sag, pint.Quantity):
+            raise TypeError('sag() must return a pint.Quantity')
+        if phase_model == 'thin':
+            return -2 * sag
+        return self._projected_path(r, sag, second_order=phase_model != 'projected_first_order')
+
+    def _projected_path(self, r: Quantity, sag: Quantity, *, second_order: bool) -> Quantity:
+        slope_squared = self.sag_der(r) ** 2
+        path = -2 * sag + 2 * sag * slope_squared
+        if second_order:
+            path -= 2 * sag * slope_squared * (slope_squared + 2 * sag * self.sag_second_der(r))
+        return path
+
+    def _exact_projected_path(self, r: Quantity) -> Quantity | None:
+        """Return the exact path difference on the flat plane, if available."""
+        return None
+
+    def minimum_nr(
+        self,
+        r: Quantity,
+        *,
+        k0: float | Quantity,
+        phase_model: _PhaseModel = 'thin',
+        nyquist_threshold: float = 1.0,
+    ) -> int:
+        """Estimate the number of points needed on a uniform radial grid.
 
         Parameters
         ----------
         r : pint.Quantity of shape (N_r,)
-            Strictly increasing, non-negative coordinates at which to evaluate
-            sag_der. At least two points are required. The estimated
-            grid spans r[0] to r[-1], including both endpoints.
+            Strictly increasing, non-negative coordinates used to sample
+            the phase slope. At least two points are required. The estimated
+            grid includes both endpoints.
         k0 : float or pint.Quantity
             Positive central optical wavenumber, in inverse metres if unitless.
             Also accepts wavelength, frequency, or density quantities supported
             by pic_utils.PlasmaUnits, using their corresponding wavenumber.
+        phase_model : {'thin', 'projected', 'projected_first_order', 'projected_second_order', 'projected_exact'}, optional
+            Use the same phase model as in apply or spectral_multiplier.
+            Defaults to 'thin'.
         nyquist_threshold : float, optional
             Positive, finite phase-step limit in units of pi, default 1.
 
@@ -332,13 +403,12 @@ class AxisymmetricMirror(ABC):
 
         Notes
         -----
-        Uses ``1 + ceil(2 * k0 * (r[-1] - r[0]) * max(abs(ds/dr)) / (threshold * pi))``,
-        with the slope supplied by sag_der. This is a
-        conservative local-slope estimate, not an exact minimum for the
-        discrete adjacent-point check. The input coordinates must capture the
-        maximum absolute slope; endpoints suffice when it is monotonic.
-        Otherwise, sample the interior too. Check the resulting grid with
-        spectral_multiplier. Only the mirror phase at k0 is considered.
+        The estimate uses the steepest sampled phase slope at k0. The thin
+        model gets this from sag_der. The other models estimate the slope
+        from differences in the selected phase. Include points wherever the
+        phase changes quickly, and check the final grid with
+        spectral_multiplier. Adding points cannot remove a phase jump at
+        a segment join.
         """
         if not np.isfinite(nyquist_threshold) or nyquist_threshold <= 0:
             raise ValueError('nyquist_threshold must be positive and finite')
@@ -357,21 +427,41 @@ class AxisymmetricMirror(ABC):
             raise ValueError('r must be one-dimensional with at least two points')
         if not np.all(np.isfinite(r_m)) or np.any(r_m < 0) or np.any(np.diff(r_m) <= 0):
             raise ValueError('r must be finite, non-negative, and strictly increasing')
-        slope = np.asarray(self.sag_der(r))
+        if phase_model == 'thin':
+            slope = 2 * np.asarray(self.sag_der(r))
+        else:
+            if r_m.size == 2:
+                r_m = np.linspace(r_m[0], r_m[-1], 3)
+            path_m = self._pupil_path(r_m * ureg.m, phase_model).m_as('m')
+            slope = np.gradient(path_m, r_m, edge_order=2)
         max_slope = np.max(np.abs(slope))
-        intervals = 2 * k0_m * (r_m[-1] - r_m[0]) * max_slope / (nyquist_threshold * np.pi)
+        intervals = k0_m * (r_m[-1] - r_m[0]) * max_slope / (nyquist_threshold * np.pi)
         return max(2, int(np.ceil(intervals)) + 1)
 
-    def apply(self, envelope: ScalarFieldEnvelope, *, nyquist_threshold: float = 1.0) -> ScalarFieldEnvelope:
+    def apply(
+        self,
+        envelope: ScalarFieldEnvelope,
+        *,
+        phase_model: _PhaseModel = 'thin',
+        nyquist_threshold: float = 1.0,
+    ) -> ScalarFieldEnvelope:
         """Apply the mirror reflection to an envelope.
 
-        Reflection is represented as a thin spectral-phase element in a folded
-        propagation frame. The input envelope is not modified.
+        The returned envelope follows the reflected beam.
 
         Parameters
         ----------
         envelope : ScalarFieldEnvelope
             Axisymmetric scalar field envelope incident on the mirror.
+        phase_model : {'thin', 'projected', 'projected_first_order', 'projected_second_order', 'projected_exact'}, optional
+            'thin' uses -2 * sag as the path difference. The projected
+            models follow the reflected rays back to the flat plane.
+
+            'projected_first_order' adds the first correction to 'thin'.
+            'projected_second_order' adds the next correction as well.
+            'projected' uses the exact phase if the mirror can calculate it
+            and the second-order correction otherwise. 'projected_exact'
+            requires an exact solution.
         nyquist_threshold : float, optional
             Positive, finite adjacent-point phase-step limit in units of pi,
             default 1. The sampling check uses envelope.k0 over the entire
@@ -393,7 +483,11 @@ class AxisymmetricMirror(ABC):
             raise ValueError('AxisymmetricMirror can only be applied to an axisymmetric envelope')
 
         multiplier = self.spectral_multiplier(
-            envelope.k_freq, envelope.r * ureg.m, k0=envelope.k0, nyquist_threshold=nyquist_threshold
+            envelope.k_freq,
+            envelope.r * ureg.m,
+            k0=envelope.k0,
+            phase_model=phase_model,
+            nyquist_threshold=nyquist_threshold,
         )
         return apply_spectral_multiplier(envelope, multiplier)
 
@@ -955,10 +1049,13 @@ class SegmentedParabolicMirror(AxisymmetricMirror):
     Notes
     -----
     Each annulus is part of a paraboloid, joined continuously to its neighbour.
-    The sag is zero at the axis. Slopes generally jump at internal edges;
-    values at an edge use the outer segment, including its one-sided slope.
+    The sag is zero at the axis. Slopes generally jump at internal edges.
+    At a join, the slope and curvature come from the outer segment.
     The final edge belongs to the last segment. Radii outside the mirror are
     rejected. Apply an aperture mask separately when modelling a larger beam.
+
+    The projected phase series is applied one segment at a time. Near a
+    join it can miss gaps or overlaps between the reflected rays.
 
     Focal-distance derivatives are zero within segments and NaN at edges
     where the focal distance jumps. The on-axis intensity approximation is
@@ -1035,6 +1132,11 @@ class SegmentedParabolicMirror(AxisymmetricMirror):
         return 1 / (2 * self._parabolic_lengths_m[indices]) / ureg.m
 
     @typing.override
+    def sag_second_der(self, r: Quantity) -> Quantity:
+        """Return each segment's curvature, using the outer segment at a join."""
+        return self._H_func(r)
+
+    @typing.override
     def focal_distance(self, r: Quantity) -> Quantity:
         _, indices = self._segment_indices(r)
         return self._foci_m[indices] * ureg.m
@@ -1095,6 +1197,14 @@ class ParabolicMirror(AxisymmetricMirror):
     def _H_func(self, r: Quantity) -> Quantity:
         """Evaluate the constant parabolic H function ``1 / (2 * focal_length)``."""
         return np.ones(np.shape(r)) / (2 * self.focal_length)
+
+    @typing.override
+    def sag_second_der(self, r: Quantity) -> Quantity:
+        return self._H_func(r)
+
+    @typing.override
+    def _exact_projected_path(self, r: Quantity) -> Quantity:
+        return -(r**2) / (np.hypot(r, self.focal_length) + self.focal_length)
 
     @typing.override
     def focal_distance(self, r: Quantity) -> Quantity:

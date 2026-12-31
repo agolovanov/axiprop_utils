@@ -582,6 +582,22 @@ def test_minimum_nr(threshold, expected, k0):
         mirror.spectral_multiplier(np.array([np.pi]), np.linspace(r[0], r[-1], nr), k0=k0, nyquist_threshold=threshold)
 
 
+@pytest.mark.parametrize(
+    'phase_model', ['projected', 'projected_first_order', 'projected_second_order', 'projected_exact']
+)
+def test_minimum_nr_projected(phase_model):
+    """Estimate the grid from the selected phase even with only the endpoints supplied."""
+    mirror = ParabolicMirror(0.5 * ureg.m)
+    r = np.array([0, 200]) * ureg.mm
+    k0 = 2000 * np.pi
+    nr = mirror.minimum_nr(r, k0=k0, phase_model=phase_model)
+    assert nr < mirror.minimum_nr(r, k0=k0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        mirror.spectral_multiplier(np.array([k0]), np.linspace(r[0], r[-1], nr), k0=k0, phase_model=phase_model)
+
+
 def test_flat_minimum_nr():
     """A flat mirror needs only the endpoints for its phase correction."""
 
@@ -630,6 +646,55 @@ def test_phase_step_warning(k0):
         warnings.simplefilter('error')
         mirror.spectral_multiplier(kz, r, k0=k0, nyquist_threshold=4)
         mirror.spectral_multiplier(kz, r[:1], k0=k0)
+
+
+def test_projected_parabolic_phase():
+    """Check both series orders against the paraboloid expansion and exact phase."""
+    mirror = ParabolicMirror(0.25 * ureg.m)
+    r = np.array([0.0, 0.015, 0.030])
+    kz = 2 * np.pi / 800e-9 * np.array([0.9, 1.0, 1.1])
+    f0 = mirror.focal_length.m_as('m')
+    first_order = -(r**2) / (2 * f0) + r**4 / (8 * f0**3)
+    second_order = first_order - r**6 / (16 * f0**5)
+    exact = f0 - np.hypot(f0, r)
+
+    for model, path in [
+        ('projected_first_order', first_order),
+        ('projected_second_order', second_order),
+        ('projected_exact', exact),
+    ]:
+        actual = mirror.spectral_multiplier(kz, r * ureg.m, phase_model=model)
+        np.testing.assert_allclose(actual, np.exp(1j * kz[:, None] * path), rtol=0, atol=3e-10)
+
+    np.testing.assert_array_equal(
+        mirror.spectral_multiplier(kz, r * ureg.m, phase_model='projected'),
+        mirror.spectral_multiplier(kz, r * ureg.m, phase_model='projected_exact'),
+    )
+
+
+def test_projected_phase_falls_back_to_second_order():
+    """A mirror with only the series can use it automatically or select it explicitly."""
+    mirror = ConstantIntensityAxiparabola(0.5 * ureg.m, 0.1 * ureg.m, 20 * ureg.mm)
+    r = np.array([0, 10, 20]) * ureg.mm
+    kz = np.array([1e7])
+    np.testing.assert_array_equal(
+        mirror.spectral_multiplier(kz, r, phase_model='projected'),
+        mirror.spectral_multiplier(kz, r, phase_model='projected_second_order'),
+    )
+    with pytest.raises(NotImplementedError, match='exact projected pupil phase'):
+        mirror.spectral_multiplier(kz, r, phase_model='projected_exact')
+
+
+def test_projected_phase_warning_uses_selected_model():
+    """A projected path can meet the phase-step limit where the thin path exceeds it."""
+    mirror = ParabolicMirror(0.5 * ureg.m)
+    r = np.array([0, 0.5]) * ureg.m
+    k0 = 4.3 * np.pi
+    with pytest.warns(UserWarning, match='at k0'):
+        mirror.spectral_multiplier(np.array([k0]), r, k0=k0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        mirror.spectral_multiplier(np.array([k0]), r, k0=k0, phase_model='projected')
 
 
 def test_parabolic_mirror_sag():
@@ -687,7 +752,8 @@ def test_mirror_parabolic_delegates_to_class():
     np.testing.assert_allclose(actual, expected)
 
 
-def test_parabolic_mirror_apply_returns_new_envelope():
+@pytest.mark.parametrize('phase_model', ['thin', 'projected', 'projected_exact'])
+def test_parabolic_mirror_apply_returns_new_envelope(phase_model):
     """Applying a lossless mirror should preserve energy and its input."""
     wavelength = 800 * ureg.nm
     duration = 30 * ureg.fs
@@ -705,12 +771,15 @@ def test_parabolic_mirror_apply_returns_new_envelope():
     field_ft_before = envelope.Field_ft.copy()
     mirror = ParabolicMirror(0.5 * ureg.m)
 
-    reflected = mirror.apply(envelope)
+    reflected = mirror.apply(envelope, phase_model=phase_model)
     with pytest.warns(UserWarning, match='at k0'):
-        reflected_strict = mirror.apply(envelope, nyquist_threshold=0.01)
+        reflected_strict = mirror.apply(envelope, phase_model=phase_model, nyquist_threshold=0.01)
     np.testing.assert_array_equal(reflected_strict.Field_ft, reflected.Field_ft)
-    sag = mirror.sag(envelope.r * ureg.m)
-    expected_multiplier = mirror_reflection(envelope.k_freq / ureg.m, sag)
+    r = envelope.r * ureg.m
+    if phase_model == 'thin':
+        expected_multiplier = mirror_reflection(envelope.k_freq / ureg.m, mirror.sag(r))
+    else:
+        expected_multiplier = mirror.spectral_multiplier(envelope.k_freq, r, phase_model=phase_model)
 
     assert reflected is not envelope
     np.testing.assert_allclose(envelope.Field_ft, field_ft_before)

@@ -405,6 +405,18 @@ def test_sag_der(depth):
     np.testing.assert_allclose(simpson(slope, x=r.m_as('m')), sag[-1] - sag[0], rtol=1e-8)
 
 
+@pytest.mark.parametrize('depth', [-0.1, 0, 0.1])
+def test_axiparabola_sag_second_der(depth):
+    """The analytic curvature agrees with the slope derivative and its axial limit."""
+    mirror = ConstantIntensityAxiparabola(0.5 * ureg.m, depth * ureg.m, 20 * ureg.mm)
+    r = np.linspace(0.1, 19.9, 21) * ureg.mm
+    step = 0.001 * ureg.mm
+    slope_derivative = (mirror.sag_der(r + step) - mirror.sag_der(r - step)) / (2 * step.m_as('m'))
+
+    np.testing.assert_allclose(mirror.sag_second_der(r).m_as('1/m'), slope_derivative, rtol=2e-8)
+    np.testing.assert_allclose(mirror.sag_second_der(0 * ureg.m).m_as('1/m'), 1, rtol=1e-14)
+
+
 def test_axiparabola_sag_starts_at_vertex():
     """The nonsingular ODE should be evaluated directly at the vertex."""
     mirror = ConstantIntensityAxiparabola(0.5 * ureg.m, 10 * ureg.cm, 20 * ureg.mm)
